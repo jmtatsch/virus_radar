@@ -195,41 +195,42 @@ class Geocoder:
         return df
 
     def geocode(
-        self, city: str, country: Optional[str] = None
+        self,
+        city: str,
+        country: Optional[str] = None,
+        admin1: Optional[str] = None,
     ) -> Tuple[Optional[float], Optional[float]]:
         """
         Geocode a city using the geonames database.
         Parameters:
             city (str): The name of the city.
-            state (str, optional): The state or province.
-            country (str, optional): The country.
+            country (str, optional): The ISO country code.
+            admin1 (str, optional): The geonames admin1 code of the state, which
+                tells places of the same name apart (see GERMAN_ADMIN1_CODES).
         Returns:
             tuple: A tuple containing the latitude and longitude of the city.
         """
         logger.debug("Geocoding city: %s, country: %s", city, country)
-        data = self.data.copy()
-
-        # these require a different table to resolve admin code and thus are not active
-        # filter the dataframe based on city, state, and country
-        # if state:
-        #    data = data[data['admin1_code'].str.lower() == state.lower()]
+        data = self.data
+        wanted = city.strip().lower()
 
         if country:
             data = data[data["country_code"].str.lower() == country.lower()]
+        if admin1:
+            data = data[data["admin1_code"].astype(str) == admin1]
 
-        result = data[data["name"].str.lower() == city.lower()]
+        result = data[data["name"].str.lower() == wanted]
 
         # if there are no results, try to match the city name with the 'asciiname' column
         if result.empty:
-            result = data[data["asciiname"].str.lower() == city.lower()]
+            result = data[data["asciiname"].str.lower() == wanted]
 
-        # if there are no results, try to match the city name with the 'alternatenames' column
+        # if there are no results, look for it among the alternate names. Those are
+        # a comma separated list, and only a whole entry counts: a plain substring
+        # search finds 'Berg' inside 'Heidelberg' and 'Halle' inside 'Hallein'.
         if result.empty:
-            result = data[
-                data["alternatenames"].str.contains(
-                    city.lower(), case=False, na=False, regex=False
-                )
-            ]
+            alternates = "," + data["alternatenames"].fillna("").str.lower() + ","
+            result = data[alternates.str.contains(f",{wanted},", regex=False)]
 
         # if there are multiple results, return the most likely one
         if len(result) > 1:
@@ -244,6 +245,75 @@ class Geocoder:
         else:
             logger.warning("Could not find coordinates for city: %s", city)
             return None, None
+
+
+# geonames admin1 code of every Bundesland, keyed by its official short code
+GERMAN_ADMIN1_CODES = {
+    "BW": "01",
+    "BY": "02",
+    "HB": "03",
+    "HH": "04",
+    "HE": "05",
+    "NI": "06",
+    "NW": "07",
+    "RP": "08",
+    "SL": "09",
+    "SH": "10",
+    "BB": "11",
+    "MV": "12",
+    "SN": "13",
+    "ST": "14",
+    "TH": "15",
+    "BE": "16",
+}
+
+# Klärwerke named after something other than a place geonames knows
+KLAERWERK_COORDINATES = {
+    # Klärwerk Emschermündung, Dinslaken
+    "Emschermündung": (51.567, 6.733),
+}
+
+
+def klaerwerk_name_candidates(standort: str) -> list:
+    """
+    The place names a Klärwerk's name may stand for, most specific first.
+
+    AMELAG names a plant after its town, and where a town has several it adds a
+    district or a number: 'Berlin Ruhleben', 'Dortmund-Deusen', 'Hamburg 01',
+    'Düsseldorf (Nord)', 'Ludwigshafen (BASF)'. The town is what geonames knows.
+    """
+    candidates = [standort.strip()]
+    without_brackets = standort.split("(")[0].strip()
+    candidates.append(without_brackets)
+    # 'Frankfurt-Griesheim' -> 'Frankfurt', 'Berlin Ruhleben' -> 'Berlin'.
+    # Whole-entry matching in Geocoder.geocode keeps a first word such as 'Bad'
+    # from matching anything.
+    candidates.append(without_brackets.split("-")[0].strip())
+    candidates.append(without_brackets.split(" ")[0].strip())
+    unique = []
+    for candidate in candidates:
+        if candidate and candidate not in unique:
+            unique.append(candidate)
+    return unique
+
+
+def geocode_klaerwerk(
+    geocoder: Geocoder, standort: str, bundesland: Optional[str] = None
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Coordinates of a wastewater treatment plant from its AMELAG name.
+
+    The Bundesland short code, when known, restricts the search to that state, so
+    that 'Berg' in Baden-Württemberg is not placed at the larger Berg in Bavaria.
+    """
+    if standort in KLAERWERK_COORDINATES:
+        return KLAERWERK_COORDINATES[standort]
+    admin1 = GERMAN_ADMIN1_CODES.get(bundesland) if bundesland else None
+    for candidate in klaerwerk_name_candidates(standort):
+        coordinates = geocoder.geocode(city=candidate, country="DE", admin1=admin1)
+        if coordinates[0] is not None:
+            return coordinates
+    return None, None
 
 
 if __name__ == "__main__":

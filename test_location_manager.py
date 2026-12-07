@@ -88,6 +88,18 @@ def test_all_bundeslaender_are_mapped():
         assert region in VALID_REGIONS, f"invalid region {region} for {short}"
 
 
+def test_regions_match_the_assignment_published_by_the_rki():
+    """GrippeWeb ships the Bundesland-to-region table; ours has to agree with it."""
+    table = pd.read_csv(
+        "data/GrippeWeb_Daten_des_Wochenberichts/Kontextmaterialien/GrippeWeb_Zuordung_Regionen.tsv",
+        sep="\t",
+    )
+    table = table[table["Region"] != "Bundesweit"]
+    assert len(table) == 16
+    for bundesland, region in zip(table["Bundesland"], table["Region"]):
+        assert province2region[province_to_short(bundesland)] == region, bundesland
+
+
 def test_find_province_index_matches_rki_bundesland_names():
     """An English province name has to find the German name used in the RKI data."""
     bundeslaender = sorted(pd.read_csv(ARE_DATA, sep="\t")["Bundesland"].unique())
@@ -124,34 +136,94 @@ def test_canonical_key_folds_umlaut_spellings():
     assert len(set(map(canonical_province_key, province_short2german.values()))) == 16
 
 
+class FakeResponse:
+    """What ipinfo.io answers, reduced to what lookup_ip reads."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        """The fake request always succeeds."""
+
+    def json(self):
+        """The decoded body."""
+        return self.payload
+
+
+GERETSRIED = {
+    "city": "Geretsried", "region": "Bavaria", "country": "DE", "loc": "47.8578,11.4805"
+}
+VIENNA = {"city": "Vienna", "region": "Vienna", "country": "AT", "loc": "48.2082,16.3738"}
+
+
+def location_for(monkeypatch, payload, allowed=True, ip_address="8.8.4.4", browser=None):
+    """Build a LocationManager with ipinfo, consent and browser position faked."""
+    import location_manager as lm
+
+    requested = []
+
+    def fake_get(url, timeout):
+        requested.append(url)
+        return FakeResponse(payload)
+
+    lm.lookup_ip.clear()
+    monkeypatch.setattr(lm, "get_forwarded_ip", lambda: ip_address)
+    monkeypatch.setattr(lm.requests, "get", fake_get)
+    monkeypatch.setattr(lm, "ip_lookup_allowed", lambda: allowed)
+    monkeypatch.setattr(lm.st, "warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        lm,
+        "streamlit_geolocation",
+        lambda: browser or {"latitude": None, "longitude": None},
+    )
+    return lm.LocationManager, requested
+
+
+def test_no_request_is_sent_without_consent(monkeypatch):
+    """The visitor's IP address stays here until they allow the lookup."""
+    manager, requested = location_for(monkeypatch, GERETSRIED, allowed=False)
+
+    location = manager().location
+
+    assert requested == []
+    assert location["latitude"] is None
+    assert location["province_short"] is None
+    assert location["region"] == "Unknown"
+
+
+def test_location_inside_germany_is_resolved(monkeypatch):
+    """With consent, the lookup fills in short code, German name and region."""
+    manager, requested = location_for(monkeypatch, GERETSRIED)
+
+    location = manager().location
+
+    assert requested == ["https://ipinfo.io/8.8.4.4/json"]
+    assert location["city"] == "Geretsried"
+    assert location["latitude"] == 47.8578
+    assert location["province_short"] == "BY"
+    assert location["province_de"] == "Bayern"
+    assert location["region"] == "Sueden"
+
+
+def test_bundesland_does_not_depend_on_how_ipinfo_spells_it(monkeypatch):
+    """ipinfo calls Berlin 'State of Berlin'; the coordinates decide instead."""
+    berlin = {"city": "Berlin", "region": "State of Berlin", "country": "DE", "loc": "52.5244,13.4105"}
+    manager, _ = location_for(monkeypatch, berlin)
+
+    location = manager().location
+
+    assert location["province_short"] == "BE"
+    assert location["province_de"] == "Berlin"
+
+
 def test_location_outside_germany_keeps_coordinate_keys(monkeypatch):
     """
     A visitor outside Germany used to leave location without latitude/longitude,
     which made the Abwasser tab raise a KeyError.
     """
-    import location_manager as lm
+    manager, _ = location_for(monkeypatch, VIENNA)
 
-    class ForeignResult:
-        """An ipinfo result for a visitor outside Germany."""
-
-        country = "AT"
-        city = "Vienna"
-        province = "Vienna"
-        lat = 48.2082
-        lng = 16.3738
-
-    class ForeignLookup:
-        error = False
-        current_result = ForeignResult()
-
-    monkeypatch.setattr(lm, "get_forwarded_ip", lambda: "1.2.3.4")
-    monkeypatch.setattr(lm.geocoder, "ipinfo", lambda ip: ForeignLookup())
-    monkeypatch.setattr(lm.st, "warning", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        lm, "streamlit_geolocation", lambda: {"latitude": None, "longitude": None}
-    )
-
-    location = lm.LocationManager().location
+    location = manager().location
 
     assert location["latitude"] is None
     assert location["longitude"] is None
@@ -159,30 +231,40 @@ def test_location_outside_germany_keeps_coordinate_keys(monkeypatch):
     assert location["region"] == "Unknown"
 
 
-def test_location_inside_germany_is_resolved(monkeypatch):
-    """The happy path fills in short code, German name and region."""
-    import location_manager as lm
+def test_ip_lookup_is_not_repeated_on_every_rerun(monkeypatch):
+    """Streamlit reruns the script per interaction; ipinfo is asked only once."""
+    manager, requested = location_for(monkeypatch, GERETSRIED)
 
-    class GermanResult:
-        """An ipinfo result for a visitor in Germany."""
+    first = manager().location
+    second = manager().location
 
-        country = "DE"
-        city = "Geretsried"
-        province = "Bavaria"
-        lat = 47.8578
-        lng = 11.4805
+    assert len(requested) == 1
+    assert first == second
 
-    class GermanLookup:
-        error = False
-        current_result = GermanResult()
 
-    monkeypatch.setattr(lm, "get_forwarded_ip", lambda: "1.2.3.4")
-    monkeypatch.setattr(lm.geocoder, "ipinfo", lambda ip: GermanLookup())
+def test_browser_position_makes_the_ip_lookup_unnecessary(monkeypatch):
+    """A position shared by the browser is resolved offline, with no request."""
+    manager, requested = location_for(
+        monkeypatch, VIENNA, browser={"latitude": 52.52, "longitude": 13.405}
+    )
 
-    location = lm.LocationManager().location
+    location = manager().location
 
-    assert location["city"] == "Geretsried"
-    assert location["latitude"] == 47.8578
-    assert location["province_short"] == "BY"
-    assert location["province_de"] == "Bayern"
-    assert location["region"] == "Sueden"
+    assert requested == []
+    assert location["province_short"] == "BE"
+
+
+@pytest.mark.parametrize(
+    "forwarded", ["192.168.1.20", "127.0.0.1", "8.8.8.8/../../evil", "not an ip", ""]
+)
+def test_only_public_ip_addresses_are_looked_up(monkeypatch, forwarded):
+    """
+    X-Forwarded-For comes from the client. Anything but a public address is
+    neither sent to ipinfo nor allowed to shape the request URL.
+    """
+    manager, requested = location_for(monkeypatch, GERETSRIED, ip_address=forwarded)
+
+    location = manager().location
+
+    assert requested == []
+    assert location["latitude"] is None

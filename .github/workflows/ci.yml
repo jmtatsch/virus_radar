@@ -48,6 +48,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Move the data sets to their current upstream state
+        # The checkout above pins each data set to the commit recorded in this
+        # repository, which is what a pull request should be tested against. The
+        # scheduled run exists to notice upstream changes, so it tests today's
+        # data instead - the same data update.sh puts into the image.
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          git submodule update --remote --depth 1
+          git submodule status
+
       - name: Check the data sets are present
         run: |
           for tsv in \
@@ -66,7 +76,7 @@ jobs:
         # 9.11/10 at the time of writing. The gate catches a regression without
         # demanding a cleanup of the module-level names and dict() calls that
         # pylint dislikes about a Streamlit script.
-        run: pylint --fail-under=9.0 app.py geocode.py location_manager.py
+        run: pylint --fail-under=9.0 app.py tabs.py forecast.py traffic_lights.py charts.py datasets.py geocode.py location_manager.py
 
   image:
     name: Image

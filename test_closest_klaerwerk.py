@@ -1,7 +1,8 @@
-"""Tests for the helper functions in app.py."""
+"""Tests for the helper functions of the page."""
 
 import pandas as pd
-from app import find_closest_klaerwerk, render_traffic_lights
+from datasets import find_closest_klaerwerk
+from traffic_lights import render_traffic_lights
 
 ABWASSER_DATA = "data/Abwassersurveillance_AMELAG/amelag_einzelstandorte.tsv"
 
@@ -66,3 +67,23 @@ def test_render_traffic_lights_without_data():
     """
     render_traffic_lights({})
     render_traffic_lights({}, "Some heading")
+
+
+def test_find_closest_klaerwerk_in_the_largest_cities():
+    """
+    Plants named after a district ('Berlin Ruhleben', 'Hamburg 01',
+    'Düsseldorf (Nord)') could not be geocoded, so a visitor in Berlin was sent
+    to Potsdam and one in Hamburg to Hetlingen.
+    """
+    abwasser = pd.read_csv(ABWASSER_DATA, sep="\t")
+    expectations = {
+        "Berlin": (52.52, 13.405),
+        "Hamburg": (53.55, 9.99),
+        "Düsseldorf": (51.23, 6.77),
+        "Hannover": (52.37, 9.73),
+    }
+    for city, (latitude, longitude) in expectations.items():
+        result = find_closest_klaerwerk(
+            abwasser, {"latitude": latitude, "longitude": longitude}
+        )
+        assert result.startswith(city), f"{city} resolved to {result}"

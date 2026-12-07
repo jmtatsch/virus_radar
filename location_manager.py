@@ -1,12 +1,20 @@
-"""A class to manage location derived from ip address or from self localization via streamlit_geolocation."""
+"""
+Manages the visitor's location, which preselects their region and Klärwerk.
 
+Nothing is located without the visitor asking for it. They can share the
+browser's position, which is resolved offline on this server, or allow a lookup
+of their IP address, which is the one request this app sends to a third party
+on a visitor's behalf.
+"""
+
+import ipaddress
 import logging
 from typing import Optional, Dict, Any, Sequence
 
 import streamlit as st
 from streamlit_geolocation import streamlit_geolocation
+import requests
 import reverse_geocoder as rg  # reverse geocode from coordinates
-import geocoder  # geocode from ip address
 
 # Configure logging
 logging.basicConfig(
@@ -58,7 +66,7 @@ province_short2english: Dict[str, str] = {
 province2region: Dict[str, str] = {
     "BW": "Sueden",
     "BY": "Sueden",
-    "BE": "Mitte (West)",
+    "BE": "Osten",
     "BB": "Osten",
     "HB": "Norden (West)",
     "HH": "Norden (West)",
@@ -147,12 +155,71 @@ def get_forwarded_ip() -> str | None:
     # Example: "X-Forwarded-For': '13.51.91.225, 162.158.90.188'"
     if "X-Forwarded-For" in headers:
         x_forwarded_for = headers["X-Forwarded-For"]
-        first_ip = x_forwarded_for.split(", ")[0]
-        logger.info("Forwarded IP: %s", first_ip)
-        return first_ip
+        # the address itself is personal data and stays out of the log
+        return x_forwarded_for.split(",")[0].strip()
     else:
         logger.debug("No X-Forwarded-For header found")
         return None
+
+
+ip_lookup_consent_key = "ip_lookup_allowed"
+ip_lookup_url = "https://ipinfo.io/{ip}/json"
+
+
+@st.cache_data(ttl=3600, max_entries=5000, show_spinner=False)
+def lookup_ip(ip_address: str) -> Optional[Dict[str, Any]]:
+    """
+    Locate an IP address via ipinfo.io, or return None when that fails.
+
+    Cached, so that the reruns Streamlit performs on every interaction do not
+    send the address again. Only called once the visitor has allowed it.
+    """
+    try:
+        # X-Forwarded-For is set by the client. Parsing it keeps anything that is
+        # not an address out of the request URL, and a private or loopback address
+        # saves the request altogether.
+        parsed = ipaddress.ip_address(ip_address.strip())
+    except ValueError:
+        logger.warning("Forwarded address is not an IP address, not looking it up")
+        return None
+    if not parsed.is_global:
+        return None
+
+    try:
+        response = requests.get(ip_lookup_url.format(ip=parsed), timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        latitude, longitude = (float(part) for part in data["loc"].split(","))
+    except (requests.RequestException, KeyError, ValueError) as error:
+        logger.error("IP lookup failed: %s", type(error).__name__)
+        return None
+    # The Bundesland is derived from the coordinates, as for a browser position.
+    # ipinfo's own region names ('State of Berlin', 'Free and Hanseatic City of
+    # Hamburg') follow no spelling the mapping above could rely on.
+    return {
+        "city": data.get("city"),
+        "country": data.get("country"),
+        "latitude": latitude,
+        "longitude": longitude,
+    }
+
+
+def ip_lookup_allowed() -> bool:
+    """
+    Whether the visitor has allowed the IP lookup, asking them if they have not.
+
+    The answer is kept for the browser session, so the question is asked once.
+    """
+    if st.session_state.get(ip_lookup_consent_key):
+        return True
+    if st.button(
+        "Ungefähren Standort über IP-Adresse bestimmen",
+        help="Ihre IP-Adresse wird dazu einmalig an ipinfo.io übermittelt.",
+    ):
+        st.session_state[ip_lookup_consent_key] = True
+        # run again from the top, so that the question is no longer on the page
+        st.rerun()
+    return False
 
 
 class LocationManager:
@@ -160,67 +227,59 @@ class LocationManager:
 
     def __init__(self) -> None:
         """
-        Determine the visitor's location from their IP address, falling back to
-        browser geolocation whenever that does not yield a German location.
+        Offer the visitor both ways of sharing a location and use what they chose.
 
         'latitude' and 'longitude' are always present in self.location, so
-        callers can test them without guarding every single lookup; any
-        localization path may leave them None.
+        callers can test them without guarding every single lookup. They stay
+        None until the visitor shares a location, and the page then shows its
+        nationwide defaults.
         """
         self.ip_address: Optional[str] = get_forwarded_ip()
         self.location: Dict[str, Any] = {"latitude": None, "longitude": None}
-        if self.ip_address:
-            logger.info("Using IP address: %s", self.ip_address)
-            geocoder_result = geocoder.ipinfo(self.ip_address)
-            if geocoder_result.error is False:
-                # geocode was successful
-                if geocoder_result.current_result.country == "DE":
-                    logger.info(
-                        "Location determined: %s, %s",
-                        geocoder_result.current_result.city,
-                        geocoder_result.current_result.country,
-                    )
-                    self.location["city"] = geocoder_result.current_result.city
-                    self.location["country"] = geocoder_result.current_result.country
-                    self.location["province"] = geocoder_result.current_result.province
-                    self.location["latitude"] = geocoder_result.current_result.lat
-                    self.location["longitude"] = geocoder_result.current_result.lng
-                else:
-                    logger.warning(
-                        "User outside Germany: %s",
-                        geocoder_result.current_result.country,
-                    )
-                    st.warning(
-                        "You seem to be outside of Germany but the data is only available for Germany. Please accept localization via browser or select your location of interest manually."
-                    )
-                    # the IP is of no use here, but the browser may still report a
-                    # German position, e.g. when the visitor is behind a VPN
-                    self.get_location_from_browser()
-            else:
-                logger.error("Geocoding failed for IP %s", self.ip_address)
-                st.warning(
-                    f"Could not determine your location from IP address {self.ip_address}. Please accept localization via browser or select your location of interest manually."
-                )
-                self.get_location_from_browser()
-        else:
-            logger.warning("No IP address available for localization")
-            st.warning(
-                "Could not determine your IP address for localization. Please accept localization via browser or select your location of interest manually."
-            )
-            self.get_location_from_browser()
+
+        st.caption(
+            "📍 Mit Ihrem Standort werden Region und nächstgelegenes Klärwerk "
+            "vorausgewählt. Der Browser-Standort (Symbol) wird nur auf diesem "
+            "Server ausgewertet; für die Bestimmung über die IP-Adresse wird diese "
+            "an ipinfo.io übermittelt. Ohne Standort sehen Sie die bundesweiten Daten."
+        )
+        self.get_location_from_browser()
+        if self.location["latitude"] is None and self.ip_address:
+            if ip_lookup_allowed():
+                self.use_ip_location()
 
         self.add_province()
         self.add_province_short()
         logger.debug("Final location: %s", self.location)
+
+    def use_ip_location(self) -> None:
+        """Locate the visitor by IP address. Requires their consent beforehand."""
+        ip_location = lookup_ip(self.ip_address)
+        if ip_location is None:
+            logger.error("Geocoding the visitor's IP address failed")
+            st.warning(
+                "Ihr Standort konnte über die IP-Adresse nicht bestimmt werden. "
+                "Bitte wählen Sie Ihren Ort manuell aus."
+            )
+        elif ip_location["country"] == "DE":
+            logger.info("Location determined: %s, DE", ip_location["city"])
+            self.location.update(ip_location)
+        else:
+            logger.warning("User outside Germany: %s", ip_location["country"])
+            st.warning(
+                "Sie scheinen sich außerhalb Deutschlands zu befinden, die Daten "
+                "liegen aber nur für Deutschland vor. Bitte wählen Sie Ihren Ort "
+                "manuell aus."
+            )
 
     def get_location_from_browser(self) -> None:
         """
         Get the location from the browser using streamlit_geolocation.
         """
         logger.info("Getting location from browser")
-        location_result = streamlit_geolocation()
-        self.location["latitude"] = location_result["latitude"]
-        self.location["longitude"] = location_result["longitude"]
+        location_result = streamlit_geolocation() or {}
+        self.location["latitude"] = location_result.get("latitude")
+        self.location["longitude"] = location_result.get("longitude")
 
     def add_province(self) -> None:
         """

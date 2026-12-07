@@ -49,7 +49,8 @@ RUN useradd -m -u 1000 appuser \
 # from geonames.org on the first request that needs a Klärwerk.
 COPY --chown=appuser:appuser cities1000/ cities1000/
 
-COPY --chown=appuser:appuser app.py geocode.py location_manager.py ./
+COPY --chown=appuser:appuser app.py tabs.py forecast.py traffic_lights.py charts.py datasets.py \
+    geocode.py location_manager.py ./
 COPY --chown=appuser:appuser .streamlit/ .streamlit/
 COPY --chown=appuser:appuser update.sh docker-entrypoint.sh ./
 # update.sh reads the data set URLs from here and clones them itself, which is why
