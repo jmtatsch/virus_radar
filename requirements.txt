@@ -1,8 +1,8 @@
-plotly==6.9.0
-pandas==3.0.5
-streamlit==1.62.0
+plotly==7.1.0
+pandas==3.0.6
+streamlit==1.64.0
 streamlit-geolocation==0.0.10
-statsmodels==0.14.6
+statsmodels==0.15.0
 watchdog==6.0.0
 geopy==2.5.0
 reverse_geocoder==1.5.1
